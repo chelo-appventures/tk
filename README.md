@@ -48,6 +48,79 @@ Creates the necessary folder structure (`backlog`, `review`, `blocked`, `done`) 
 
 ### `tk status`
 Shows a summary of what you have in `00_WORKING` (your current focus) and a task count by status for each active project.
+Tasks are listed **ordered by ticket ID** (numeric aware) by default; use `--order-by-file` for
+creation-date order. It also accepts `--project {name}` to narrow the summary to one project.
+
+### `tk list [board] [options]`
+Lists the tasks of a single *board* (i.e. one status column of the Kanban board) across every project.
+
+| Board | Content |
+| --- | --- |
+| `backlog` | tasks sitting in the `backlog/` folder of every project |
+| `review` | tasks sitting in the `review/` folder of every project |
+| `blocked` | tasks sitting in the `blocked/` folder of every project |
+| `done` | tasks sitting in the `done/` folder of every project |
+| `working` | tasks linked in `00_WORKING` (your current focus) |
+| `all` | every task of every project |
+
+```bash
+tk list                       # same as `tk status` (summary of every project / every board)
+tk list done                  # every task in a 'done' folder
+tk list review --order-by-id  # ordered by ticket ID (this is the default)
+tk list working               # what you are working on right now
+tk list backlog --project tructa-adm
+tk list all --plain           # machine readable TSV (id, project, status, path, title)
+```
+
+| Option | Description |
+| --- | --- |
+| `--order-by-id` | Sort by ticket ID — **this is the default**. The sort is *numeric aware*, so `...-6` comes before `...-54` (same rule used by `tk board`). Tasks without an ID are listed last. |
+| `--order-by-file` | Sort by filename instead (i.e. creation date order). |
+| `--project {name}` | Restrict the output to a single project. |
+| `--plain` | Machine readable output (TSV, no colors) — handy for agents and scripts. |
+
+The summary view (`tk list` / `tk status`, the one showing *every* board of every project) uses
+the same ordering and shows the ticket ID next to each task:
+
+```text
+📂 tructa-adm
+  [done]:       25
+    - TRUCTA-ADM-1   Initialize repo with TypeScript + lint + formatter
+    - TRUCTA-ADM-2   Scaffold backend workspace (Node + Express + TS)
+    - TRUCTA-ADM-10  Define DailyCageLog entity + computed-field DB validations
+```
+
+Aliases are accepted too: `todo` → `backlog`, `work`/`current`/`wip` → `working`,
+`completed` → `done`, `ls` → `list`.
+
+### `tk context [project] [--clear]`
+Manages the **project context file**: a tiny marker (`.tk-context`) that tells `tk` which
+project you are working on. When the file is found in the current folder — or in any
+parent folder, up to `~/tasks` or `~` — `tk list` is automatically scoped to that project.
+
+```bash
+tk context                  # show the context that applies here
+tk context tructa-adm       # create ./.tk-context pointing to tructa-adm
+tk context --clear          # remove the context file of the current folder
+```
+
+The file may contain the project name explicitly:
+
+```text
+tructa-adm
+```
+
+…or be left empty, in which case the project is derived from the folder that owns the file
+(the closest ancestor with `backlog/`, `review/`, `blocked/` or `done/` inside `~/tasks`).
+
+| Situation | Result |
+| --- | --- |
+| `cd ~/tasks/tructa-adm && tk list done` | only the `done` tasks of `tructa-adm` |
+| `cd ~/tasks/tructa-adm/backlog && tk list` | summary of `tructa-adm` only |
+| `tk list done --project other` | explicit `--project` always wins over the context |
+| context points to a missing project | warning, listing falls back to every project |
+
+> `.tkproject` is accepted as an alternative file name.
 
 ### `tk new`
 Creates a new task from the template in the `backlog` directory of a selected project. Prompts for a "slug" for the filename.
@@ -86,6 +159,23 @@ tk review validate PROJ-123
 
 ### `tk new [project] [slug] [title]` or `tk --new`
 Creates a new task. If `project` and `slug` are provided, runs non-interactively without `fzf` or `nvim` prompts.
+
+The file keeps the usual `YYYYMMDD-slug.md` name. The ticket ID is detected from the slug
+(`PROJ-123-implement-auth` → `PROJ-123`) and stored in the task metadata, so `tk list` can
+render one clean line per task:
+
+```markdown
+# Task: [PROJ-123] Implement OAuth Login
+
+- **ID:** PROJ-123
+- **Status:** #backlog
+- **Created:** 2026-11-30
+- **Project:** proj
+```
+
+```text
+- PROJ-123  Implement OAuth Login
+```
 
 ### `tk work [task-query]` or `tk --work`
 Links a task to `00_WORKING`. If `task-query` (e.g. ticket ID, slug, or file path) is provided, runs non-interactively without `fzf`.
@@ -157,6 +247,15 @@ tk --open PROJ-123
 tk --review PROJ-123
 tk --done PROJ-123
 tk --blocked PROJ-123
+
+# Inspect a board (non-interactive)
+tk list done
+tk list working --order-by-id
+tk list all --plain
+
+# Scope the listing to the project of the current folder
+tk context tructa-adm
+tk list done
 ```
 
 ### `tk push {project} {user@host}`

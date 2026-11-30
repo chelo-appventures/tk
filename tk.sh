@@ -14,6 +14,10 @@ TASKS_DIR="$HOME/tasks"
 TEMPLATE="$TASKS_DIR/.templates/task.md"
 WORKING_DIR="$TASKS_DIR/00_WORKING"
 
+# Context files: when one is found in the current folder (or any parent up to
+# ~/tasks / ~), the project it points to becomes the default scope of `tk list`.
+TK_CONTEXT_FILES=".tk-context .tkproject"
+
 # Colors
 BLUE='\033[0;34m'
 GREEN='\033[0;32m'
@@ -24,23 +28,120 @@ NC='\033[0m'
 
 # --- SUBCOMMANDS ---
 
-# 1. STATUS: View project summary
-cmd_status() {
-  echo -e "${MAGENTA}🚀 CURRENT FOCUS${NC}"
-  find "$WORKING_DIR" -name "*.md" 2>/dev/null | while read -r f; do
-    if [ -L "$f" ]; then
-      local target=$(readlink "$f")
-      local proj=$(basename $(dirname $(dirname "$target")))
-      echo -e "  ${GREEN}→${NC} $(basename "$f" .md) ${BLUE}[$proj]${NC}"
-    else
-      echo -e "  ${GREEN}→${NC} $(basename "$f" .md)"
-    fi
+# Helper: print the tasks of a status folder, ordered by ticket ID (default)
+# or by filename. Each line looks like:  <ID>  <slug>
+list_status_tasks() {
+  local folder="$1" order_by="${2:-id}"
+  local records
+  records=$(mktemp "${TMPDIR:-/tmp}/tk-status.XXXXXX") || return 1
+
+  find "$folder" -name "*.md" 2>/dev/null | while read -r f; do
+    local id title slug flag=0
+    local meta
+    meta=$(read_task_meta "$f")
+    id=$(printf '%s' "$meta" | cut -f1)
+    title=$(printf '%s' "$meta" | cut -f3)
+    slug=$(basename "$f" .md)
+    [ -n "$title" ] || title="$slug"
+    [ -n "$id" ] || flag=1
+    printf '%s\t%s\t%s\n' "$flag" "$id" "$title" >>"$records"
   done
+
+  if [ "$order_by" = "file" ]; then
+    LC_ALL=C sort -t$'\t' -k3,3 "$records"
+  else
+    LC_ALL=C sort -t$'\t' -k1,1 -k2,2V -k3,3 "$records"
+  fi | awk -F'\t' '
+    {
+      n++
+      if ($2 == "") { ids[n] = ""; slug[n] = $3 }
+      else { ids[n] = $2; slug[n] = $3 }
+      if (length(ids[n]) > wid) wid = length(ids[n])
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (ids[i] == "") printf "    - %s\n", slug[i]
+        else printf "    - %-*s  %s\n", wid, ids[i], slug[i]
+      }
+    }
+  '
+
+  rm -f "$records"
+}
+
+# 1. STATUS: View project summary (optionally restricted to a single project)
+cmd_status() {
+  local only_project="" order_by="id"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --order-by-id | --order-by | --id) order_by="id"; shift ;;
+      --order-by-file | --order-by-name | --file | --name) order_by="file"; shift ;;
+      --project | --proj)
+        if [ $# -lt 2 ]; then
+          echo -e "${RED}Error: --project requires a project name${NC}"
+          return 1
+        fi
+        only_project="$2"
+        shift 2
+        ;;
+      *) shift ;;
+    esac
+  done
+
+  echo -e "${MAGENTA}🚀 CURRENT FOCUS${NC}"
+  local focus_records
+  focus_records=$(mktemp "${TMPDIR:-/tmp}/tk-focus.XXXXXX" 2>/dev/null) || focus_records=""
+  if [ -n "$focus_records" ]; then
+    find "$WORKING_DIR" -name "*.md" 2>/dev/null | while read -r f; do
+      local id slug proj="" flag=0
+      if [ -L "$f" ]; then
+        local target=$(readlink "$f")
+        proj=$(basename $(dirname $(dirname "$target")))
+        if [ -n "$only_project" ] && [ "$proj" != "$only_project" ]; then
+          continue
+        fi
+      fi
+      local meta
+      meta=$(read_task_meta "$f")
+      id=$(printf '%s' "$meta" | cut -f1)
+      slug=$(printf '%s' "$meta" | cut -f3)
+      [ -n "$slug" ] || slug=$(basename "$f" .md)
+      [ -n "$id" ] || flag=1
+      printf '%s\t%s\t%s\t%s\n' "$flag" "$id" "$slug" "$proj" >>"$focus_records"
+    done
+    if [ "$order_by" = "file" ]; then
+      LC_ALL=C sort -t$'\t' -k3,3 "$focus_records"
+    else
+      LC_ALL=C sort -t$'\t' -k1,1 -k2,2V -k3,3 "$focus_records"
+    fi | awk -F'\t' -v green="$GREEN" -v blue="$BLUE" -v nc="$NC" '
+      {
+        n++
+        ids[n] = $2
+        slug[n] = $3
+        proj[n] = $4
+        if (length(ids[n]) > wid) wid = length(ids[n])
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          if (proj[i] != "") printf "  %s→%s %-*s  %s%s\n", green, nc, wid, (ids[i] == "" ? slug[i] : ids[i]), blue, slug[i] " [" proj[i] "]" nc
+          else printf "  %s→%s %-*s  %s%s\n", green, nc, wid, (ids[i] == "" ? slug[i] : ids[i]), blue, slug[i] nc
+        }
+      }
+    '
+    rm -f "$focus_records"
+  fi
 
   echo -e "\n${BLUE}=== ACTIVE PROJECTS ===${NC}"
   find "$TASKS_DIR" -maxdepth 1 -type d \
     -not -path "$TASKS_DIR" -not -path "*/.*" \
-    -not -path "*00_WORKING*" -not -path "*99_ARCHIVE*" | sort | while read -r project; do
+    -not -path "*00_WORKING*" -not -path "*99_ARCHIVE*" \
+    -not -path "$TASKS_DIR/reviews" -not -path "$TASKS_DIR/review" -not -path "$TASKS_DIR/done" |
+    sort | while read -r project; do
+
+    if [ -n "$only_project" ] && [ "$(basename "$project")" != "$only_project" ]; then
+      continue
+    fi
 
     echo -e "${YELLOW}📂 $(basename "$project")${NC}"
     for s in "backlog" "review" "blocked" "done"; do
@@ -49,12 +150,455 @@ cmd_status() {
         local count=$(find "$folder" -name "*.md" 2>/dev/null | wc -l)
         if [ "$count" -gt 0 ]; then
           echo -e "  [${s}]: $count"
-          find "$folder" -name "*.md" -exec basename {} .md \; | sed 's/^/    - /'
+          list_status_tasks "$folder" "$order_by"
         fi
       fi
     done
     echo ""
   done
+}
+
+# --- LIST: show the tasks of a board (status column) ---
+
+# Canonical boards and their accepted aliases
+normalize_board() {
+  case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+    backlog | todo | to-do) echo "backlog" ;;
+    review | reviewing | in-review) echo "review" ;;
+    blocked | block | stuck) echo "blocked" ;;
+    done | complete | completed | finished) echo "done" ;;
+    working | work | current | wip | in-progress | inprogress) echo "working" ;;
+    all | every | all-boards) echo "all" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Helper: resolve a (possibly symlinked) path to its real location
+resolve_real_path() {
+  local path="$1" target=""
+  if [ -L "$path" ]; then
+    target=$(readlink "$path" 2>/dev/null)
+  fi
+  [ -n "$target" ] || { echo "$path"; return 0; }
+  case "$target" in
+    /*) echo "$target" ;;
+    *) echo "$(cd -P "$(dirname "$path")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$target")" ;;
+  esac
+}
+
+# Helper: read id / status / title out of a task markdown file
+read_task_meta() {
+  awk '
+    BEGIN { id = ""; status = ""; title = "" }
+    {
+      if (title == "" && $0 ~ /^#+[[:space:]]/) {
+        t = $0
+        sub(/^#+[[:space:]]+/, "", t)
+        sub(/^[Tt][Aa][Ss][Kk]:[[:space:]]*/, "", t)
+        if (match(t, /^\[[^]]+\]/)) {
+          if (id == "") id = substr(t, RSTART + 1, RLENGTH - 2)
+          t = substr(t, RSTART + RLENGTH)
+          sub(/^[[:space:]]+/, "", t)
+        }
+        title = t
+        gsub(/\t/, " ", title)
+        next
+      }
+      if (id == "" && $0 ~ /^-[[:space:]]+\*\*[Ii][Dd]\*\*:/) {
+        v = $0
+        sub(/^.*\*\*[Ii][Dd]\*\*:[[:space:]]*/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+        id = v
+        next
+      }
+      if (status == "" && $0 ~ /^-[[:space:]]+\*\*[Ss][Tt][Aa][Tt][Uu][Ss]\*\*:/) {
+        v = $0
+        sub(/^.*\*\*[Ss][Tt][Aa][Tt][Uu][Ss]\*\*:[[:space:]]*/, "", v)
+        sub(/^#+[[:space:]]*/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+        status = tolower(v)
+        next
+      }
+    }
+    END { printf "%s\t%s\t%s\n", id, status, title }
+  ' "$1" 2>/dev/null
+}
+
+# Helper: append one task record (TSV) to the collection file
+# fields: has_id | id | project | status | path | title | filename
+add_task_record() {
+  local out="$1" file="$2" project="$3" status="$4"
+  local meta id mstatus title flag=0
+
+  meta=$(read_task_meta "$file")
+  id=$(printf '%s' "$meta" | cut -f1)
+  mstatus=$(printf '%s' "$meta" | cut -f2)
+  title=$(printf '%s' "$meta" | cut -f3)
+
+  [ -n "$title" ] || title=$(basename "$file" .md)
+  [ -n "$status" ] || status="$mstatus"
+  [ -n "$status" ] || status="?"
+  [ -n "$id" ] || flag=1
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$flag" "$id" "$project" "$status" "$file" "$title" "$(basename "$file")" >>"$out"
+}
+
+# Helper: collect every task of a board into a TSV file
+collect_board_tasks() {
+  local board="$1" project_filter="$2" out="$3"
+  : >"$out"
+
+  local proj_dir base status dir f link real proj
+
+  for proj_dir in "$TASKS_DIR"/*/; do
+    proj_dir="${proj_dir%/}"
+    [ -d "$proj_dir" ] || continue
+    base=$(basename "$proj_dir")
+    case "$base" in
+      .* | 00_* | 99_* | reviews | review | done) continue ;;
+    esac
+    if [ -n "$project_filter" ] && [ "$base" != "$project_filter" ]; then
+      continue
+    fi
+
+    for status in backlog review blocked done; do
+      [ "$board" = "all" ] || [ "$board" = "$status" ] || continue
+      dir="$proj_dir/$status"
+      [ -d "$dir" ] || continue
+      for f in "$dir"/*.md; do
+        [ -f "$f" ] || continue
+        add_task_record "$out" "$f" "$base" "$status"
+      done
+    done
+  done
+
+  # 00_WORKING holds symlinks to the real task files
+  if [ "$board" = "working" ]; then
+    [ -d "$WORKING_DIR" ] || return 0
+    for link in "$WORKING_DIR"/*.md; do
+      [ -e "$link" ] || continue
+      real=$(resolve_real_path "$link")
+      [ -f "$real" ] || continue
+      proj=$(basename "$(dirname "$(dirname "$real")")")
+      if [ -n "$project_filter" ] && [ "$proj" != "$project_filter" ]; then
+        continue
+      fi
+      add_task_record "$out" "$real" "$proj" "working"
+    done
+  fi
+}
+
+show_list_help() {
+  echo -e "${BLUE}tk list${NC}"
+  echo -e "Usage: tk list [board] [options]\n"
+  echo -e "Boards:"
+  echo -e "  ${GREEN}backlog${NC}   tasks sitting in the 'backlog' folder of every project"
+  echo -e "  ${GREEN}review${NC}    tasks sitting in the 'review' folder of every project"
+  echo -e "  ${GREEN}blocked${NC}   tasks sitting in the 'blocked' folder of every project"
+  echo -e "  ${GREEN}done${NC}      tasks sitting in the 'done' folder of every project"
+  echo -e "  ${GREEN}working${NC}   tasks linked in 00_WORKING (your current focus)"
+  echo -e "  ${GREEN}all${NC}       every task of every project"
+  echo -e "\nOptions:"
+  echo -e "  ${YELLOW}--order-by-id${NC}      sort by ticket ID (default, numeric aware: ...-6 before ...-54)"
+  echo -e "  ${YELLOW}--order-by-file${NC}    sort by filename instead (creation date order)"
+  echo -e "  ${YELLOW}--project${NC} {name}   only tasks of a single project"
+  echo -e "  ${YELLOW}--plain${NC}           machine readable output (TSV, no colors)"
+  echo -e "\nContext:"
+  echo -e "  ${MAGENTA}tk list${NC} is automatically scoped to the project of the nearest"
+  echo -e "  context file (.tk-context) found in the current folder or any parent."
+  echo -e "  ${GREEN}tk context {project}${NC} creates one, ${GREEN}tk context --clear${NC} removes it."
+  echo -e "\nExamples:"
+  echo -e "  ${BLUE}tk list done${NC}"
+  echo -e "  ${BLUE}tk list review --order-by-id${NC}"
+  echo -e "  ${BLUE}tk list working --project tructa-adm${NC}"
+}
+
+# --- CONTEXT: project context files ---
+
+# Helper: find the context file that applies to the current directory.
+# The lookup walks up from $PWD and stops at ~/tasks or $HOME (inclusive).
+find_context_file() {
+  local dir="$PWD"
+  local name
+
+  while :; do
+    for name in $TK_CONTEXT_FILES; do
+      if [ -f "$dir/$name" ]; then
+        echo "$dir/$name"
+        return 0
+      fi
+    done
+    [ "$dir" = "$TASKS_DIR" ] && return 1
+    [ "$dir" = "$HOME" ] && return 1
+    [ "$dir" = "/" ] && return 1
+    dir=$(dirname "$dir")
+  done
+}
+
+# Helper: project root that owns a given directory (walks up to ~/tasks)
+project_from_path() {
+  local dir="$1"
+  local base
+
+  while :; do
+    base=$(basename "$dir")
+    if [ -d "$dir/backlog" ] || [ -d "$dir/review" ] || [ -d "$dir/blocked" ] || [ -d "$dir/done" ]; then
+      echo "$base"
+      return 0
+    fi
+    if [ "$(dirname "$dir")" = "$TASKS_DIR" ]; then
+      case "$base" in
+        .* | 00_* | 99_* | reviews | review | done) ;;
+        *) echo "$base"; return 0 ;;
+      esac
+    fi
+    [ "$dir" = "/" ] && return 1
+    [ "$dir" = "." ] && return 1
+    dir=$(dirname "$dir")
+  done
+}
+
+# Helper: project name stored in a context file.
+# An explicit name inside the file wins; an empty file means "the project
+# that owns the folder where the file lives".
+context_project_from_file() {
+  local ctx="$1"
+  local name=""
+
+  name=$(grep -v '^[[:space:]]*#' "$ctx" 2>/dev/null | grep -v '^[[:space:]]*$' | head -n 1 |
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+  if [ -n "$name" ]; then
+    echo "$name"
+    return 0
+  fi
+
+  project_from_path "$(dirname "$ctx")"
+}
+
+# Helper: resolve the active context -> "project<TAB>file"
+resolve_context() {
+  local ctx project
+  ctx=$(find_context_file) || return 1
+  project=$(context_project_from_file "$ctx") || return 1
+  [ -n "$project" ] || return 1
+  printf '%s\t%s\n' "$project" "$ctx"
+}
+
+# Helper: does a project exist under ~/tasks?
+project_exists() {
+  [ -n "$1" ] || return 1
+  [ -d "$TASKS_DIR/$1" ]
+}
+
+# 1c. CONTEXT: show / create / remove the project context file
+cmd_context() {
+  local action="show"
+  local project=""
+  local target=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --clear | --remove | --rm) action="clear"; shift ;;
+      --show | --list) action="show"; shift ;;
+      -h | --help)
+        echo -e "${BLUE}tk context${NC}"
+        echo -e "Usage: tk context [project] [--clear]"
+        echo -e ""
+        echo -e "  ${GREEN}tk context${NC}                 Show the context that applies to the current folder"
+        echo -e "  ${GREEN}tk context {project}${NC}      Create a context file for {project} in the current folder"
+        echo -e "  ${GREEN}tk context --clear${NC}        Remove the context file of the current folder"
+        echo -e ""
+        echo -e "Context files: ${YELLOW}$TK_CONTEXT_FILES${NC}"
+        echo -e "The file may contain the project name, or be empty to use the folder it lives in."
+        return 0
+        ;;
+      -*) echo -e "${RED}Error: unknown option '$1'${NC}"; return 1 ;;
+      *)
+        if [ "$action" = "show" ] && [ -z "$project" ]; then
+          project="$1"
+        else
+          echo -e "${RED}Error: unexpected argument '$1'${NC}"
+          return 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [ "$action" = "clear" ]; then
+    local removed=false name
+    for name in $TK_CONTEXT_FILES; do
+      if [ -f "$PWD/$name" ]; then
+        rm -f "$PWD/$name"
+        echo -e "${GREEN}✅ Removed context file: $PWD/$name${NC}"
+        removed=true
+      fi
+    done
+    if [ "$removed" = "false" ]; then
+      echo -e "${YELLOW}⚠️ No context file in $PWD${NC}"
+    fi
+    return 0
+  fi
+
+  if [ -n "$project" ]; then
+    if ! project_exists "$project"; then
+      echo -e "${RED}Error: project '$project' not found in $TASKS_DIR${NC}"
+      return 1
+    fi
+    target="$PWD/${TK_CONTEXT_FILES%% *}"
+    printf '%s\n' "$project" >"$target"
+    echo -e "${GREEN}✅ Context created: $target${NC}"
+    echo -e "   ${BLUE}project:${NC} $project"
+    echo -e "   ${BLUE}scope:${NC}  tk list now defaults to this project from $(pwd)"
+    return 0
+  fi
+
+  # show
+  local ctx ctx_project
+  ctx=$(find_context_file)
+  if [ -z "$ctx" ]; then
+    echo -e "${YELLOW}📍 No context file found (searched up to $TASKS_DIR / $HOME)${NC}"
+    echo -e "   ${BLUE}create one with:${NC} tk context {project}"
+    return 0
+  fi
+  ctx_project=$(context_project_from_file "$ctx")
+  echo -e "${MAGENTA}📍 CONTEXT${NC}"
+  echo -e "  ${BLUE}file:${NC}    $ctx"
+  echo -e "  ${BLUE}project:${NC} $ctx_project"
+  if project_exists "$ctx_project"; then
+    echo -e "  ${GREEN}✓ tk list is scoped to '$ctx_project' here${NC}"
+  else
+    echo -e "  ${RED}✗ project '$ctx_project' does not exist in $TASKS_DIR${NC}"
+  fi
+}
+
+# 1b. LIST: show the tasks of a board
+cmd_list() {
+  local board="" order_by="id" project="" plain="false"
+  local canonical="" ctx_file="" ctx_project=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --order-by-id | --order-by | --id) order_by="id"; shift ;;
+      --order-by-file | --order-by-name | --file | --name) order_by="file"; shift ;;
+      --project | --proj)
+        if [ $# -lt 2 ]; then
+          echo -e "${RED}Error: --project requires a project name${NC}"
+          return 1
+        fi
+        project="$2"
+        shift 2
+        ;;
+      --plain | --raw | --no-color | --tsv) plain="true"; shift ;;
+      -h | --help) show_list_help; return 0 ;;
+      -*) echo -e "${RED}Error: unknown option '$1'${NC}"; show_list_help; return 1 ;;
+      *)
+        if [ -z "$board" ]; then
+          board="$1"
+        else
+          echo -e "${RED}Error: unexpected argument '$1'${NC}"
+          return 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  # Context file: scopes the listing to a single project.
+  # An explicit --project always wins over the context.
+  if [ -z "$project" ]; then
+    local ctx
+    ctx=$(resolve_context) && {
+      ctx_project=$(printf '%s' "$ctx" | cut -f1)
+      ctx_file=$(printf '%s' "$ctx" | cut -f2)
+      if ! project_exists "$ctx_project"; then
+        echo -e "${YELLOW}⚠️ Context project '$ctx_project' not found in $TASKS_DIR (ignored)${NC}"
+        ctx_project=""
+        ctx_file=""
+      fi
+    }
+    [ -n "$ctx_project" ] && project="$ctx_project"
+  fi
+
+  if [ -n "$project" ] && ! project_exists "$project"; then
+    echo -e "${RED}Error: project '$project' not found in $TASKS_DIR${NC}"
+    return 1
+  fi
+
+  # No board requested: keep the classic summary (backwards compatible)
+  if [ -z "$board" ]; then
+    if [ -n "$ctx_project" ]; then
+      echo -e "${MAGENTA}📍 CONTEXT: ${ctx_project}${NC} ${BLUE}($(basename "$ctx_file"))${NC}"
+    fi
+    cmd_status --project "$project" --order-by "$order_by"
+    return 0
+  fi
+
+  canonical=$(normalize_board "$board")
+  if [ -z "$canonical" ]; then
+    echo -e "${RED}Error: unknown board '$board'${NC}"
+    echo -e "Valid boards: backlog review blocked done working all"
+    return 1
+  fi
+
+  if [ -n "$ctx_project" ] && [ "$plain" != "true" ]; then
+    echo -e "${MAGENTA}📍 CONTEXT: ${ctx_project}${NC} ${BLUE}($(basename "$ctx_file"))${NC}"
+  fi
+
+  local raw sorted
+  raw=$(mktemp "${TMPDIR:-/tmp}/tk-list-raw.XXXXXX") || return 1
+  sorted=$(mktemp "${TMPDIR:-/tmp}/tk-list-sorted.XXXXXX") || { rm -f "$raw"; return 1; }
+
+  collect_board_tasks "$canonical" "$project" "$raw"
+
+  if [ "$order_by" = "id" ]; then
+    LC_ALL=C sort -t$'\t' -k1,1 -k2,2V -k7,7 "$raw" >"$sorted"
+  else
+    LC_ALL=C sort -t$'\t' -k3,3 -k7,7 "$raw" >"$sorted"
+  fi
+
+  local count
+  count=$(wc -l <"$sorted" | tr -d ' ')
+
+  if [ "$plain" = "true" ]; then
+    awk -F'\t' '
+      {
+        id = ($2 == "" ? "-" : $2)
+        printf "%s\t%s\t%s\t%s\t%s\n", id, $3, $4, $5, $6
+      }
+    ' "$sorted"
+  else
+    if [ "$count" = "1" ]; then
+      echo -e "${BLUE}=== BOARD: ${canonical} (${count} task) ===${NC}"
+    else
+      echo -e "${BLUE}=== BOARD: ${canonical} (${count} tasks) ===${NC}"
+    fi
+    awk -F'\t' -v blue="$BLUE" -v yellow="$YELLOW" -v nc="$NC" '
+      {
+        n++
+        ids[n] = ($2 == "" ? "-" : $2)
+        proj[n] = $3
+        stat[n] = $4
+        title[n] = $6
+        if (length(ids[n]) > wid) wid = length(ids[n])
+        if (length(proj[n]) > wproj) wproj = length(proj[n])
+      }
+      END {
+        if (n == 0) {
+          print "  (no tasks)"
+          exit
+        }
+        printf "%s%-*s  %-*s  %s%s\n", blue, wid, "ID", wproj, "PROJECT", "TASK", nc
+        for (i = 1; i <= n; i++) {
+          printf "  %-*s  %s%-*s%s  %s\n", wid, ids[i], yellow, wproj, proj[i], nc, title[i]
+        }
+      }
+    ' "$sorted"
+  fi
+
+  rm -f "$raw" "$sorted"
 }
 
 # Helper: Locate task file by query non-interactively
@@ -81,6 +625,19 @@ find_task_file() {
   local match=$(find "$TASKS_DIR" -not -path '*/.*' -iname "*$query*.md" 2>/dev/null | head -n 1)
   if [[ -n "$match" ]]; then
     echo "$match"
+    return 0
+  fi
+
+  # Match by ticket ID stored inside the file (the ID is not part of the
+  # file name anymore, e.g. "**ID:** PROJ-123" or "# Task: [PROJ-123] ...")
+  local by_id=$(find "$TASKS_DIR" -name "*.md" -not -path '*/.*' \
+    -exec grep -l -F "**ID:** $query" {} + 2>/dev/null | head -n 1)
+  if [[ -z "$by_id" ]]; then
+    by_id=$(find "$TASKS_DIR" -name "*.md" -not -path '*/.*' \
+      -exec grep -l -F "[$query]" {} + 2>/dev/null | head -n 1)
+  fi
+  if [[ -n "$by_id" ]]; then
+    echo "$by_id"
     return 0
   fi
 
@@ -114,6 +671,59 @@ select_task_file_with_fzf() {
   fi
 }
 
+# --- TASK FILES: helpers ---
+
+# Helper: extract the ticket ID out of a slug.
+# The ID is the leading UPPERCASE prefix followed by the first numeric
+# segment:  TRUCTA-ADM-25-biometry-validator  ->  TRUCTA-ADM-25
+extract_task_id() {
+  printf '%s' "$1" | awk -F'-' '
+    {
+      id = ""
+      found = 0
+      for (i = 1; i <= NF; i++) {
+        if (i == 1) {
+          if ($i !~ /^[A-Z][A-Z0-9]*$/) { print ""; exit }
+          id = $i
+          continue
+        }
+        if ($i ~ /^[0-9]+$/) { id = id "-" $i; found = 1; break }
+        id = id "-" $i
+      }
+      if (found) print id
+      else print ""
+    }
+  '
+}
+
+# Helper: create a task file from the template filling id / project / created
+create_task_file() {
+  local dest="$1" project="$2" title="$3" id="$4"
+  local header="$title"
+
+  cp "$TEMPLATE" "$dest"
+
+  if [ -n "$id" ] && [ -n "$title" ]; then
+    header="[$id] $title"
+  elif [ -n "$id" ]; then
+    header="[$id]"
+  fi
+
+  awk -v header="$header" -v id="$id" -v project="$project" -v created="$(date +%Y-%m-%d)" '
+    BEGIN { t = 0; i = 0; s = 0; c = 0; p = 0 }
+    /^#[[:space:]]*Task:/ && !t {
+      print "# Task: " header
+      t = 1
+      next
+    }
+    /^-[[:space:]]+\*\*Status:\*\*/ && !i && id != "" { print "- **ID:** " id; i = 1 }
+    /^-[[:space:]]+\*\*Status:\*\*/ && !s { print "- **Status:** #backlog"; s = 1; next }
+    /^-[[:space:]]+\*\*Created:\*\*/ && !c { print "- **Created:** " created; c = 1; next }
+    /^-[[:space:]]+\*\*Project:\*\*/ && !p { print "- **Project:** " project; p = 1; next }
+    { print }
+  ' "$dest" >"$dest.tmp" && mv "$dest.tmp" "$dest"
+}
+
 # 2. NEW: Create task from template
 cmd_new() {
   local project="$1"
@@ -126,15 +736,22 @@ cmd_new() {
     if [[ ! -d "$project_dir" ]]; then
       mkdir -p "$project_dir/backlog" "$project_dir/review" "$project_dir/blocked" "$project_dir/done"
     fi
-    local filename="$(date +%Y%m%d)-$slug.md"
-    local dest="$project_dir/backlog/$filename"
 
-    cp "$TEMPLATE" "$dest"
-    sed -i '' "s/created:.*/created: $(date +%Y-%m-%d)/" "$dest" 2>/dev/null || sed -i "s/created:.*/created: $(date +%Y-%m-%d)/" "$dest"
-    if [[ -n "$title" ]]; then
-      sed -i '' "s/^# Task:.*/# Task: $title/" "$dest" 2>/dev/null || sed -i "s/^# Task:.*/# Task: $title/" "$dest"
-    fi
+    local task_id filename dest
+    task_id=$(extract_task_id "$slug")
+
+    filename="$(date +%Y%m%d)-$slug.md"
+    dest="$project_dir/backlog/$filename"
+    local n=2
+    while [ -e "$dest" ]; do
+      filename="$(date +%Y%m%d)-$slug-$n.md"
+      dest="$project_dir/backlog/$filename"
+      n=$((n + 1))
+    done
+
+    create_task_file "$dest" "$project" "$title" "$task_id"
     echo -e "${GREEN}✅ Task created:${NC} $dest"
+    [ -n "$task_id" ] && echo -e "   ${BLUE}ID:${NC} $task_id"
     return 0
   fi
 
@@ -150,11 +767,18 @@ cmd_new() {
 
   echo -n "Task title (slug): "
   read slug
-  local filename="$(date +%Y%m%d)-$slug.md"
-  local dest="$project_sel/backlog/$filename"
+  local task_id filename dest
+  task_id=$(extract_task_id "$slug")
+  filename="$(date +%Y%m%d)-$slug.md"
+  dest="$project_sel/backlog/$filename"
+  local n=2
+  while [ -e "$dest" ]; do
+    filename="$(date +%Y%m%d)-$slug-$n.md"
+    dest="$project_sel/backlog/$filename"
+    n=$((n + 1))
+  done
 
-  cp "$TEMPLATE" "$dest"
-  sed -i '' "s/created:.*/created: $(date +%Y-%m-%d)/" "$dest" 2>/dev/null || sed -i "s/created:.*/created: $(date +%Y-%m-%d)/" "$dest"
+  create_task_file "$dest" "$rel_project" "" "$task_id"
   if [ -t 0 ] && command -v nvim &>/dev/null; then
     nvim "$dest"
   else
@@ -672,7 +1296,13 @@ show_help() {
   echo -e "Interactive & Non-Interactive Commands:"
   echo -e "  ${GREEN}init | --init${NC}                            Initialize folder structure and link tk to ~/bin"
   echo -e "  ${GREEN}proj | --proj {name}${NC}                     Create a new project structure"
-  echo -e "  ${GREEN}status | ls | --status${NC}                   Show current focus and active projects summary"
+  echo -e "  ${GREEN}status | --status${NC}                        Show current focus and active projects summary"
+  echo -e "  ${GREEN}list | ls [board]${NC}                        List the tasks of a board (backlog|review|blocked|done|working|all)"
+  echo -e "  ${GREEN}list [board] --order-by-id${NC}               List a board ordered by ticket ID (default)"
+  echo -e "  ${GREEN}list [board] --order-by-file${NC}             List a board ordered by filename (creation date)"
+  echo -e "  ${GREEN}list [board] --project {name}${NC}            List a board for a single project"
+  echo -e "  ${GREEN}list [board] --plain${NC}                     List a board as machine readable TSV (no colors)"
+  echo -e "  ${GREEN}context | ctx [project]${NC}                  Show/create the project context file (.tk-context)"
   echo -e "  ${GREEN}new | --new {proj} {slug} [title]${NC}        Create task (non-interactive if args provided)"
   echo -e "  ${GREEN}work | --work {task-query}${NC}               Link task to 00_WORKING (non-interactive if arg provided)"
   echo -e "  ${GREEN}review | --review {task-query}${NC}           Move task to 'review' folder"
@@ -718,7 +1348,18 @@ show_jira_help() {
 # --- MAIN LOGIC ---
 
 case "$1" in
-status | list | ls | --status | --ls) cmd_status ;;
+status | --status)
+  shift
+  cmd_status "$@"
+  ;;
+list | ls | --list | --ls)
+  shift
+  cmd_list "$@"
+  ;;
+context | ctx | --context)
+  shift
+  cmd_context "$@"
+  ;;
 new | --new) cmd_new "$2" "$3" "$4" ;;
 work | current | cur | --work | --cur | --current) cmd_work "$2" ;;
 open | --open) cmd_open "$2" ;;
